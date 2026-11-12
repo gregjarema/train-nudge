@@ -1,0 +1,8 @@
+name = "round-paper-dece"
+main = "worker.js"
+compatibility_date = "2026-11-12"
+account_id = "904a55113ed4db298e2b978000998a82"
+workers_dev = true
+
+[observability]
+enabled = true
