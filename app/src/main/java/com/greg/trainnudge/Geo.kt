@@ -51,7 +51,9 @@ object Geo {
     }
 
     /** Start and end times (ms) of every window occurrence from yesterday to ~a week ahead. */
-    fun windowTimes(cfg: TripConfig, nowMs: Long): List<Pair<Long, Long>> {
+    fun windowTimes(r: Route, nowMs: Long): List<Pair<Long, Long>> = windowTimes(r.days, r.startMin, r.endMin, nowMs)
+
+    fun windowTimes(days: Set<Int>, startMin: Int, endMin: Int, nowMs: Long): List<Pair<Long, Long>> {
         val out = ArrayList<Pair<Long, Long>>()
         val cal = Calendar.getInstance(PERTH)
         cal.timeInMillis = nowMs
@@ -61,20 +63,20 @@ object Geo {
         cal.set(Calendar.MILLISECOND, 0)
         cal.add(Calendar.DAY_OF_YEAR, -1)
         for (i in 0 until 9) {
-            if (cal.get(Calendar.DAY_OF_WEEK) in cfg.days) {
+            if (cal.get(Calendar.DAY_OF_WEEK) in days) {
                 val midnight = cal.timeInMillis
-                val s = midnight + cfg.startMin * 60_000L
-                val endMin = if (cfg.endMin > cfg.startMin) cfg.endMin else cfg.endMin + 1440
-                out.add(Pair(s, midnight + endMin * 60_000L))
+                val s = midnight + startMin * 60_000L
+                val e = if (endMin > startMin) endMin else endMin + 1440
+                out.add(Pair(s, midnight + e * 60_000L))
             }
             cal.add(Calendar.DAY_OF_YEAR, 1)
         }
         return out
     }
 
-    /** Next time (ms) after [nowMs] that this trip's window starts, or null. */
-    fun nextStart(cfg: TripConfig, nowMs: Long): Long? =
-        windowTimes(cfg, nowMs).map { it.first }.filter { it > nowMs }.minOrNull()
+    /** Next time (ms) after [nowMs] that this route's window starts, or null. */
+    fun nextStart(r: Route, nowMs: Long): Long? =
+        windowTimes(r, nowMs).map { it.first }.filter { it > nowMs }.minOrNull()
 
     /** e.g. "Mon–Fri 06:30–08:30" or "Every day 06:00–22:00". */
     fun describeWindow(days: Set<Int>, start: Int, end: Int): String {
@@ -111,15 +113,15 @@ object Geo {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
     )
 
-    /** (Re)register 100 m EXIT geofences for every trip with a place set ("home", "work"). */
+    /** (Re)register a 100 m EXIT geofence (requestId = route id) at every route's place. */
     @SuppressLint("MissingPermission")
     fun registerAll(c: Context, onDone: (String) -> Unit = {}) {
         try {
             if (!hasFine(c)) { onDone("Location permission missing"); return }
-            val fences = TripStore.loadAll(c).filter { it.hasPlace }.map { cfg ->
+            val fences = RouteStore.loadAll(c).filter { it.hasPlace && it.enabled && it.usesGeofence }.take(90).map { r ->
                 Geofence.Builder()
-                    .setRequestId(cfg.trip.fenceId)
-                    .setCircularRegion(cfg.lat!!, cfg.lng!!, RADIUS_M)
+                    .setRequestId(r.id)
+                    .setCircularRegion(r.placeLat!!, r.placeLng!!, RADIUS_M)
                     .setExpirationDuration(Geofence.NEVER_EXPIRE)
                     .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_EXIT)
                     .build()

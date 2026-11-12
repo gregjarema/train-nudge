@@ -46,20 +46,20 @@ object Notifier {
         false
     }
 
-    fun openApp(c: Context, trip: Trip?): PendingIntent {
+    fun openApp(c: Context, routeId: String?, requestCode: Int): PendingIntent {
         val i = Intent(c, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        if (trip != null) i.putExtra(MainActivity.EXTRA_TRIP, trip.key)
+        if (routeId != null) i.putExtra(MainActivity.EXTRA_ROUTE, routeId)
         return PendingIntent.getActivity(
-            c, 50 + (trip?.notifId ?: 0), i,
+            c, requestCode, i,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
     }
 
-    /** Status class of the chosen train, used to decide whether a refresh should alert again. */
-    private fun statusClass(board: Trains.Board, chosenKey: Long, first: Trains.Departure?): String {
+    /** Status class of the chosen service, used to decide whether a refresh should alert again. */
+    private fun statusClass(board: Trains.Board, route: Route, chosenKey: Long, first: Trains.Departure?): String {
         if (chosenKey != 0L) {
-            val same = board.departures.firstOrNull { it.key == chosenKey }
+            val same = board.departures.firstOrNull { it.key == chosenKey && route.includes(it) }
             if (same != null) {
                 if (same.cancelled) return "cancelled"
                 if (same.delayed) return "delayed"
@@ -74,52 +74,54 @@ object Notifier {
     }
 
     /**
-     * Post (or update) the live train notification for [trip].
+     * Post (or update) the live notification for [route].
      * [refresh] = true for auto-refresh updates: quiet unless the status became Delayed/Cancelled.
-     * Returns the due time (ms) of the chosen train, or 0 if none.
+     * Returns the due time (ms) of the chosen service, or 0 if none.
      */
-    fun postTrip(c: Context, trip: Trip, board: Trains.Board, walkMin: Int, refresh: Boolean): Long {
+    fun postRoute(c: Context, route: Route, board: Trains.Board, refresh: Boolean): Long {
         if (!canNotify(c)) return 0L
         ensureChannels(c)
         val nm = c.getSystemService(NotificationManager::class.java) ?: return 0L
         val now = System.currentTimeMillis()
         val b = Notification.Builder(c, CH_TRAINS)
-            .setSmallIcon(R.drawable.ic_train)
-            .setContentIntent(openApp(c, trip))
+            .setSmallIcon(if (route.isBus) R.drawable.ic_bus else R.drawable.ic_train)
+            .setContentIntent(openApp(c, route.id, route.notifId))
             .setAutoCancel(true)
             .setCategory(Notification.CATEGORY_STATUS)
 
         var chosenDue = 0L
         var alert = !refresh
+        val kind = if (route.isBus) "bus" else "train"
 
         if (board.textMode) {
-            val text = if (board.isJson) board.message else (board.text ?: "Couldn't get train times")
-            b.setContentTitle(trip.textTitle)
+            val text = board.message
+            b.setContentTitle(route.name.ifBlank { route.lineLabel() })
                 .setContentText(text)
                 .setStyle(Notification.BigTextStyle().bigText(text))
         } else {
-            val catchable = Trains.catchable(board, walkMin, now)
+            val catchable = Trains.catchable(board, route, now)
             val first = catchable.firstOrNull()
-            val prevKey = TripStore.chosenKey(c, trip)
-            val cls = statusClass(board, if (refresh) prevKey else 0L, first)
+            val prevKey = RouteStore.chosenKey(c, route.id)
+            val cls = statusClass(board, route, if (refresh) prevKey else 0L, first)
             if (refresh) {
-                val prev = TripStore.lastStatus(c, trip)
+                val prev = RouteStore.lastStatus(c, route.id)
                 alert = cls != prev && (cls == "delayed" || cls == "cancelled")
             }
-            TripStore.setLastStatus(c, trip, cls)
+            RouteStore.setLastStatus(c, route.id, cls)
 
             val lines = ArrayList<String>()
             if (first == null) {
-                val next = board.departures.firstOrNull { !it.cancelled && it.dueMs > now }
-                val text = if (next != null) "Next train ${Trains.clock(next.dueMs)}" else "No departures listed"
-                b.setContentTitle("No more trains you can catch soon").setContentText(text)
+                val next = Trains.matching(board, route).firstOrNull { !it.cancelled && it.dueMs > now }
+                val text = if (next != null) "Next $kind ${Trains.clock(next.dueMs)}" else "No departures listed"
+                b.setContentTitle(if (route.isBus) "No more buses you can catch soon" else "No more trains you can catch soon")
+                    .setContentText(text)
                 lines.add(text)
-                TripStore.setChosenKey(c, trip, 0L)
+                RouteStore.setChosenKey(c, route.id, 0L)
             } else {
                 chosenDue = first.dueMs
-                TripStore.setChosenKey(c, trip, first.key)
-                val title = "${Trains.clock(first.dueMs)} to ${trip.destination} · ${Trains.statusPhrase(first)}"
-                val spare = Trains.minutesUntil(first.dueMs, now) - walkMin
+                RouteStore.setChosenKey(c, route.id, first.key)
+                val title = "${Trains.headline(first, route)} · ${Trains.statusPhrase(first, route.isBus)}"
+                val spare = Trains.minutesUntil(first.dueMs, now) - route.travelMin
                 val leave = if (spare <= 0) "Leave now" else "Leave now — $spare min spare"
                 val second = catchable.getOrNull(1)
                 val text = if (second != null) "$leave · then ${Trains.clock(second.dueMs)}" else leave
@@ -131,20 +133,106 @@ object Notifier {
                     .setShowWhen(true)
                     .setTimeoutAfter((first.dueMs - now).coerceAtLeast(0L) + 5 * 60_000L)
                 lines.add(text)
-                if (first.platform != null) lines.add("Platform ${first.platform}")
+                if (route.isBus) lines.add("Departs ${Trains.clock(first.dueMs)} · Stop ${route.stopCode}")
+                else if (first.platform != null) lines.add("Platform ${first.platform}")
             }
-            // Cancelled services from now until the chosen train (or the next 30 min).
+            // Cancelled services from now until the chosen one (or the next 30 min).
             val until = if (chosenDue > 0L) chosenDue else now + 30 * 60_000L
-            board.departures.filter { it.cancelled && it.dueMs >= now - 60_000L && it.dueMs <= until }
+            Trains.matching(board, route).filter { it.cancelled && it.dueMs >= now - 60_000L && it.dueMs <= until }
                 .forEach { lines.add("${Trains.clock(it.key)} cancelled") }
             board.alert?.let { lines.add(it) }
             b.setStyle(Notification.BigTextStyle().bigText(lines.joinToString("\n")))
         }
         b.setOnlyAlertOnce(!alert)
         try {
-            nm.notify(trip.notifId, b.build())
+            nm.notify(route.notifId, b.build())
         } catch (e: Exception) {
             // ignore (e.g. permission revoked mid-way)
+        }
+        return chosenDue
+    }
+
+    /**
+     * One notification for several routes leaving from the same place (in list order; the first
+     * route owns the notification id). Title = the soonest catchable option; one line per route,
+     * e.g. "Bus 970 · 6 min (walk 2) — on time". A single route uses [postRoute].
+     * Returns the due time (ms) of the soonest catchable service, or 0 if none.
+     */
+    fun postGroup(c: Context, items: List<Pair<Route, Trains.Board>>, refresh: Boolean): Long {
+        if (items.isEmpty()) return 0L
+        if (items.size == 1) return postRoute(c, items[0].first, items[0].second, refresh)
+        if (!canNotify(c)) return 0L
+        ensureChannels(c)
+        val nm = c.getSystemService(NotificationManager::class.java) ?: return 0L
+        val now = System.currentTimeMillis()
+        val lead = items[0].first
+        var alert = !refresh
+
+        data class Option(val route: Route, val dep: Trains.Departure, val second: Trains.Departure?)
+
+        val options = ArrayList<Option>()
+        val lines = ArrayList<String>()
+        for ((r, board) in items) {
+            val catchable = if (board.textMode) emptyList<Trains.Departure>() else Trains.catchable(board, r, now)
+            val first = catchable.firstOrNull()
+            if (!board.textMode) {
+                val cls = statusClass(board, r, if (refresh) RouteStore.chosenKey(c, r.id) else 0L, first)
+                if (refresh) {
+                    val prev = RouteStore.lastStatus(c, r.id)
+                    if (cls != prev && (cls == "delayed" || cls == "cancelled")) alert = true
+                }
+                RouteStore.setLastStatus(c, r.id, cls)
+                RouteStore.setChosenKey(c, r.id, first?.key ?: 0L)
+            }
+            val label = if (r.isBus) {
+                val num = first?.route ?: r.include.singleOrNull()
+                if (num != null) "Bus $num" else "Bus"
+            } else {
+                "Train ${r.stationShort}"
+            }
+            val travel = "${if (r.isBike) "bike" else "walk"} ${r.travelMin}"
+            lines.add(
+                when {
+                    first != null ->
+                        "$label · ${Trains.minutesUntil(first.dueMs, now)} min ($travel) — ${Trains.statusPhrase(first, r.isBus)}"
+                    board.textMode -> "$label · ${board.message}"
+                    else -> "$label · none you can catch soon ($travel)"
+                }
+            )
+            if (first != null) options.add(Option(r, first, catchable.getOrNull(1)))
+        }
+
+        val best = options.minByOrNull { it.dep.dueMs }
+        val b = Notification.Builder(c, CH_TRAINS)
+            .setSmallIcon(if (best?.route?.isBus ?: lead.isBus) R.drawable.ic_bus else R.drawable.ic_train)
+            .setContentIntent(openApp(c, (best?.route ?: lead).id, lead.notifId))
+            .setAutoCancel(true)
+            .setCategory(Notification.CATEGORY_STATUS)
+        var chosenDue = 0L
+        if (best == null) {
+            b.setContentTitle("Nothing you can catch soon")
+                .setContentText(lines.firstOrNull() ?: "No departures listed")
+        } else {
+            chosenDue = best.dep.dueMs
+            val title = "${Trains.headline(best.dep, best.route)} · ${Trains.statusPhrase(best.dep, best.route.isBus)}"
+            val spare = Trains.minutesUntil(best.dep.dueMs, now) - best.route.travelMin
+            val leave = if (spare <= 0) "Leave now" else "Leave now — $spare min spare"
+            b.setContentTitle(title)
+                .setContentText("$leave · ${lines.size} options")
+                .setUsesChronometer(true)
+                .setChronometerCountDown(true)
+                .setWhen(best.dep.dueMs)
+                .setShowWhen(true)
+                .setTimeoutAfter((best.dep.dueMs - now).coerceAtLeast(0L) + 5 * 60_000L)
+            lines.add(0, leave)
+        }
+        items.flatMap { (_, board) -> listOfNotNull(board.alert) }.distinct().forEach { lines.add(it) }
+        b.setStyle(Notification.BigTextStyle().bigText(lines.joinToString("\n")))
+        b.setOnlyAlertOnce(!alert)
+        try {
+            nm.notify(lead.notifId, b.build())
+        } catch (e: Exception) {
+            // ignore
         }
         return chosenDue
     }
@@ -156,7 +244,7 @@ object Notifier {
             .setSmallIcon(R.drawable.ic_train)
             .setContentTitle("Train Nudge")
             .setContentText(text)
-            .setContentIntent(openApp(c, null))
+            .setContentIntent(openApp(c, null, 50))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)

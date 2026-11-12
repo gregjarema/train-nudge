@@ -7,6 +7,7 @@
     android:background="?android:attr/colorBackground">
 
     <androidx.core.widget.NestedScrollView
+        android:id="@+id/main_scroll"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:clipToPadding="false">
@@ -18,7 +19,7 @@
             android:paddingLeft="@dimen/screen_padding"
             android:paddingTop="8dp"
             android:paddingRight="@dimen/screen_padding"
-            android:paddingBottom="24dp">
+            android:paddingBottom="96dp">
 
             <!-- Header -->
             <LinearLayout
@@ -60,33 +61,26 @@
                     android:orientation="vertical"
                     android:padding="24dp">
 
-                    <com.google.android.material.button.MaterialButtonToggleGroup
-                        android:id="@+id/hero_toggle"
-                        android:layout_width="wrap_content"
+                    <!-- One button per route, filled in from code -->
+                    <HorizontalScrollView
+                        android:id="@+id/hero_toggle_scroll"
+                        android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        app:selectionRequired="true"
-                        app:singleSelection="true">
+                        android:layout_marginBottom="16dp"
+                        android:scrollbars="none">
 
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/hero_btn_morning"
-                            style="?attr/materialButtonOutlinedStyle"
+                        <com.google.android.material.button.MaterialButtonToggleGroup
+                            android:id="@+id/hero_toggle"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:text="@string/morning" />
-
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/hero_btn_evening"
-                            style="?attr/materialButtonOutlinedStyle"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="@string/evening" />
-                    </com.google.android.material.button.MaterialButtonToggleGroup>
+                            app:selectionRequired="true"
+                            app:singleSelection="true" />
+                    </HorizontalScrollView>
 
                     <TextView
                         android:id="@+id/hero_route"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="16dp"
                         android:textAppearance="?attr/textAppearanceTitleMedium" />
 
                     <TextView
@@ -167,19 +161,22 @@
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 
-            <include
-                android:id="@+id/card_morning"
-                layout="@layout/card_trip"
+            <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/gap" />
+                android:layout_marginTop="24dp"
+                android:layout_marginBottom="4dp"
+                android:paddingStart="4dp"
+                android:paddingEnd="4dp"
+                android:text="@string/routes"
+                android:textAppearance="?attr/textAppearanceTitleSmall" />
 
-            <include
-                android:id="@+id/card_evening"
-                layout="@layout/card_trip"
+            <!-- Route cards, filled in from code -->
+            <LinearLayout
+                android:id="@+id/routes_list"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/gap" />
+                android:orientation="vertical" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btn_test"
@@ -189,6 +186,35 @@
                 android:layout_gravity="center_horizontal"
                 android:layout_marginTop="@dimen/gap"
                 android:text="@string/send_test" />
+
+            <TextView
+                android:id="@+id/attribution"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:alpha="0.6"
+                android:gravity="center_horizontal"
+                android:text="@string/attribution"
+                android:textAppearance="?attr/textAppearanceLabelSmall" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:alpha="0.6"
+                android:gravity="center_horizontal"
+                android:text="@string/routing_attribution"
+                android:textAppearance="?attr/textAppearanceLabelSmall" />
         </LinearLayout>
     </androidx.core.widget.NestedScrollView>
+
+    <com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton
+        android:id="@+id/fab_add"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|end"
+        android:layout_margin="16dp"
+        android:contentDescription="@string/add_route_desc"
+        android:text="@string/add_route"
+        app:icon="@drawable/ic_add" />
 </FrameLayout>

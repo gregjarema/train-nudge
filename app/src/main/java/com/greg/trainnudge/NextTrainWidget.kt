@@ -58,11 +58,10 @@ class NextTrainWidget : AppWidgetProvider() {
 
         /** Line 1 and (optional) line 2 for the widget. */
         fun lines(c: Context, nowMs: Long = System.currentTimeMillis()): Pair<String, String?> {
-            val trip = Trips.relevant(c, nowMs)
-            val cfg = TripStore.load(c, trip)
-            val board = Trains.cached(c, trip) ?: return Pair("–", null)
-            if (board.textMode) return Pair("–", null)
-            val next = Trains.catchable(board, cfg.walkMin, nowMs).take(2)
+            val route = Routes.relevant(c, nowMs) ?: return Pair("–", null)
+            val board = Trains.cached(c, route) ?: return Pair("–", null)
+            if (board.textMode || board.stale(nowMs)) return Pair("–", null)
+            val next = Trains.catchable(board, route, nowMs).take(2)
             if (next.isEmpty()) return Pair("–", null)
             val first = "${Trains.minutesUntil(next[0].dueMs, nowMs)}m"
             val second = next.getOrNull(1)?.let { "${Trains.minutesUntil(it.dueMs, nowMs)}m" }
@@ -122,8 +121,8 @@ class NextTrainWidget : AppWidgetProvider() {
         private fun maybeFetch(c: Context) {
             try {
                 val now = System.currentTimeMillis()
-                val cfg = TripStore.load(c, Trips.relevant(c, now))
-                if (cfg.enabled && cfg.nearWindow(now) && now - TripStore.cacheAt(c, cfg.trip) > WidgetWork.STALE_MS) {
+                val r = Routes.relevant(c, now) ?: return
+                if (r.enabled && r.hasStop && r.nearWindow(now) && now - RouteStore.cacheAt(c, r.id) > WidgetWork.STALE_MS) {
                     WidgetWork.fetchSoon(c)
                 }
             } catch (e: Exception) { }

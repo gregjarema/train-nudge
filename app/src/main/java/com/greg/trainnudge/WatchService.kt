@@ -6,16 +6,15 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * "Instant mode": runs only during trip windows. Watches for Wi-Fi dropping; if that happens
- * within 300 m of the trip's place, fires the trip straight away (much faster than the geofence).
+ * "Instant mode": runs only during route windows. Watches for Wi-Fi dropping; if that happens
+ * within 300 m of a route's place, fires that route straight away (much faster than the geofence).
  */
 class WatchService : Service() {
     private val handler = Handler(Looper.getMainLooper())
@@ -37,7 +36,7 @@ class WatchService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        if (Trips.active(this).isEmpty()) {
+        if (Routes.active(this).isEmpty()) {
             stopNow()
             return START_NOT_STICKY
         }
@@ -67,34 +66,60 @@ class WatchService : Service() {
         stopSelf()
     }
 
+    /** SSID of each connected Wi-Fi network we know about (callbacks run on a binder thread). */
+    private val ssids = ConcurrentHashMap<Network, String>()
+
     private fun registerWifi() {
         try {
             val cm = getSystemService(ConnectivityManager::class.java) ?: return
-            val req = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
-            val cb = object : ConnectivityManager.NetworkCallback() {
-                override fun onLost(network: Network) {
-                    onWifiLost()
-                }
-            }
-            cm.registerNetworkCallback(req, cb)
+            val app = applicationContext
+            val cb = Wifi.makeCallback(
+                app,
+                { network, caps ->
+                    val s = Wifi.ssidFrom(caps) ?: if (Build.VERSION.SDK_INT < 31) Wifi.legacySsid(app) else null
+                    if (s != null) {
+                        ssids[network] = s
+                    }
+                },
+                { network -> onWifiLost(ssids.remove(network)) }
+            )
+            cm.registerNetworkCallback(Wifi.wifiRequest(), cb)
             callback = cb
         } catch (e: Exception) {
             callback = null // degrade to geofence-only
         }
     }
 
-    private fun onWifiLost() {
+    /**
+     * Wi-Fi dropped. Routes with this SSID assigned: wait 20 s and fire if the phone hasn't
+     * reconnected to any of that route's networks (no location check). Routes with no SSID
+     * assigned: old behaviour (fire if within 300 m of the place). Location-only routes: ignored.
+     */
+    private fun onWifiLost(lostSsid: String?) {
         val app = applicationContext
         Thread {
             try {
-                val trips = Trips.active(app)
-                if (trips.isEmpty()) return@Thread
-                val loc = Geo.quickLocation(app) ?: return@Thread
-                for (cfg in trips) {
-                    val lat = cfg.lat ?: continue
-                    val lng = cfg.lng ?: continue
-                    if (Geo.distanceM(loc.latitude, loc.longitude, lat, lng) <= Geo.WIFI_RADIUS_M) {
-                        Trips.trigger(app, cfg.trip)
+                val routes = Routes.active(app).filter { it.usesWifi }
+                if (routes.isEmpty()) return@Thread
+                val bySsid = routes.filter { it.wifiSsids.isNotEmpty() && it.hasSsid(lostSsid) }
+                val byLocation = routes.filter { it.wifiSsids.isEmpty() }
+                if (bySsid.isNotEmpty()) {
+                    try { Thread.sleep(RECONNECT_GRACE_MS) } catch (e: InterruptedException) { }
+                    val now = HashSet(ssids.values)
+                    for (r in bySsid) {
+                        if (r.wifiSsids.none { it in now }) {
+                            try { Routes.trigger(app, r.id) } catch (e: Exception) { }
+                        }
+                    }
+                }
+                if (byLocation.isNotEmpty()) {
+                    val loc = Geo.quickLocation(app) ?: return@Thread
+                    for (r in byLocation) {
+                        val lat = r.placeLat ?: continue
+                        val lng = r.placeLng ?: continue
+                        if (Geo.distanceM(loc.latitude, loc.longitude, lat, lng) <= Geo.WIFI_RADIUS_M) {
+                            try { Routes.trigger(app, r.id) } catch (e: Exception) { }
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -103,15 +128,23 @@ class WatchService : Service() {
         }.start()
     }
 
-    /** "Next to Perth: 6 min · 13 min" for the active trip, from cache. */
+    /** "Next to Perth: 6 min · 13 min" / "Next 38: 6 min · 13 min" for the active route, from cache. */
     private fun statusText(): String {
         return try {
-            val cfg = Trips.active(this).firstOrNull() ?: return "Watching for you leaving"
-            val board = Trains.cached(this, cfg.trip)
-            val watching = "Watching for you leaving ${cfg.trip.placeName.lowercase()}"
-            if (board == null || board.textMode) return watching
-            val mins = Trains.catchable(board, cfg.walkMin).take(2).map { "${Trains.minutesUntil(it.dueMs)} min" }
-            if (mins.isEmpty()) watching else "Next to ${cfg.trip.destination}: ${mins.joinToString(" · ")}"
+            val r = Routes.active(this).firstOrNull() ?: return "Watching for you leaving"
+            val board = Trains.cached(this, r)
+            val place = r.placeLabel?.takeIf { it.length <= 24 }
+            val watching = if (place != null) "Watching for you leaving $place" else "Watching for you leaving · ${r.name}"
+            if (board == null || board.textMode || board.stale()) return watching
+            val mins = Trains.catchable(board, r).take(2).map { "${Trains.minutesUntil(it.dueMs)} min" }
+            if (mins.isEmpty()) return watching
+            val what = when {
+                r.isBus && r.include.size == 1 -> "Next ${r.include.first()}"
+                r.isBus -> "Next bus"
+                r.include.size == 1 -> "Next to ${r.include.first()}"
+                else -> "Next train"
+            }
+            "$what: ${mins.joinToString(" · ")}"
         } catch (e: Exception) {
             "Watching for you leaving"
         }
@@ -123,14 +156,16 @@ class WatchService : Service() {
         val app = applicationContext
         Thread {
             try {
-                val active = Trips.active(app)
+                val active = Routes.active(app)
                 if (active.isEmpty()) {
                     handler.post { stopNow() }
                     return@Thread
                 }
-                val trip = active.first().trip
-                if (System.currentTimeMillis() - TripStore.cacheAt(app, trip) > 2 * 60_000L) {
-                    Trains.fetch(app, trip)
+                val r = active.first()
+                // Bus stops: no more than every 5 minutes in the background (Transperth rate-limits).
+                val maxAge = if (r.isBus) 5 * 60_000L else 2 * 60_000L
+                if (System.currentTimeMillis() - RouteStore.cacheAt(app, r.id) > maxAge) {
+                    Trains.fetch(app, r, background = true)
                     try { NextTrainWidget.updateAll(app) } catch (e: Exception) { }
                 }
                 handler.post {
@@ -158,5 +193,6 @@ class WatchService : Service() {
 
     companion object {
         private const val REFRESH_MS = 3 * 60_000L
+        private const val RECONNECT_GRACE_MS = 20_000L
     }
 }

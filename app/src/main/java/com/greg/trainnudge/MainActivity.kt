@@ -5,8 +5,6 @@ import android.annotation.SuppressLint
 import android.app.AlarmManager
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.location.Address
-import android.location.Geocoder
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -15,7 +13,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.View
-import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -23,32 +21,30 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
-import com.google.android.gms.location.LocationServices
-import com.google.android.gms.location.Priority
-import com.google.android.gms.tasks.CancellationTokenSource
+import androidx.core.widget.NestedScrollView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.chip.Chip
-import com.google.android.material.chip.ChipGroup
+import com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton
 import com.google.android.material.materialswitch.MaterialSwitch
-import com.google.android.material.slider.Slider
-import com.google.android.material.timepicker.MaterialTimePicker
-import com.google.android.material.timepicker.TimeFormat
-import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
     companion object {
-        const val EXTRA_TRIP = "trip"
+        const val EXTRA_ROUTE = "route"
         const val EXTRA_REFRESH = "refresh"
     }
 
     private val handler = Handler(Looper.getMainLooper())
-    private var heroTrip: Trip = Trip.MORNING
+    private var heroId: String? = null
     @Volatile private var fetching = false
     private var binding = false
+    /** Route ids + names the hero buttons were built for. */
+    private var heroSignature = ""
+    private val heroButtonIds = LinkedHashMap<Int, String>()
 
     private lateinit var heroToggle: MaterialButtonToggleGroup
+    private lateinit var heroToggleScroll: View
     private lateinit var heroRoute: TextView
     private lateinit var heroBig: TextView
     private lateinit var heroThen: TextView
@@ -58,7 +54,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var refreshBtn: MaterialButton
     private lateinit var setupCard: View
     private lateinit var setupRows: LinearLayout
-    private val cards = LinkedHashMap<Trip, TripCard>()
+    private lateinit var routesList: LinearLayout
+    private lateinit var fab: ExtendedFloatingActionButton
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -104,6 +101,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         heroToggle = findViewById(R.id.hero_toggle)
+        heroToggleScroll = findViewById(R.id.hero_toggle_scroll)
         heroRoute = findViewById(R.id.hero_route)
         heroBig = findViewById(R.id.hero_big)
         heroThen = findViewById(R.id.hero_then)
@@ -113,17 +111,16 @@ class MainActivity : AppCompatActivity() {
         refreshBtn = findViewById(R.id.btn_refresh)
         setupCard = findViewById(R.id.setup_card)
         setupRows = findViewById(R.id.setup_rows)
+        routesList = findViewById(R.id.routes_list)
+        fab = findViewById(R.id.fab_add)
 
-        cards[Trip.MORNING] = TripCard(Trip.MORNING, findViewById(R.id.card_morning))
-        cards[Trip.EVENING] = TripCard(Trip.EVENING, findViewById(R.id.card_evening))
-
-        heroTrip = Trip.fromKey(intent?.getStringExtra(EXTRA_TRIP)) ?: Trips.relevant(this)
+        heroId = intent?.getStringExtra(EXTRA_ROUTE)
 
         heroToggle.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked || binding) return@addOnButtonCheckedListener
-            val t = if (checkedId == R.id.hero_btn_evening) Trip.EVENING else Trip.MORNING
-            if (t != heroTrip) {
-                heroTrip = t
+            val id = heroButtonIds[checkedId] ?: return@addOnButtonCheckedListener
+            if (id != heroId) {
+                heroId = id
                 renderHero()
                 fetchHero()
             }
@@ -131,12 +128,24 @@ class MainActivity : AppCompatActivity() {
 
         refreshBtn.setOnClickListener { fetchHero() }
         findViewById<MaterialButton>(R.id.btn_test).setOnClickListener { sendTest() }
+        fab.setOnClickListener { openEditor(null) }
+
+        // Shrink the "+ Route" button while scrolling down, extend it again going up.
+        findViewById<NestedScrollView>(R.id.main_scroll).setOnScrollChangeListener(
+            NestedScrollView.OnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
+                if (scrollY > oldScrollY + 8) {
+                    fab.shrink()
+                } else if (scrollY < oldScrollY - 8) {
+                    fab.extend()
+                }
+            }
+        )
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        Trip.fromKey(intent.getStringExtra(EXTRA_TRIP))?.let { heroTrip = it }
+        intent.getStringExtra(EXTRA_ROUTE)?.let { heroId = it }
         renderHero()
         fetchHero()
     }
@@ -144,17 +153,23 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshSetup()
-        cards.values.forEach { it.bind() }
+        buildRouteCards()
         renderHero()
         handler.removeCallbacks(ticker)
         handler.postDelayed(ticker, 30_000L)
-        // Fetch fresh data for the hero trip whenever the app is opened.
+        // Fetch fresh data for the hero route whenever the app is opened.
         fetchHero()
         // Keep background machinery in step with settings/permissions.
-        if (Geo.hasFine(this)) Geo.registerAll(applicationContext)
-        Alarms.scheduleAll(applicationContext)
-        Alarms.syncService(applicationContext)
-        NextTrainWidget.updateAll(applicationContext)
+        Routes.applyAll(applicationContext)
+        Shortcuts.update(applicationContext)
+        Routes.maintainAsync(applicationContext) {
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    buildRouteCards()
+                    renderHero()
+                }
+            }
+        }
     }
 
     override fun onPause() {
@@ -166,16 +181,31 @@ class MainActivity : AppCompatActivity() {
 
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
 
+    private fun openEditor(routeId: String?) {
+        val i = Intent(this, RouteEditorActivity::class.java)
+        if (routeId != null) i.putExtra(RouteEditorActivity.EXTRA_ROUTE_ID, routeId)
+        startActivity(i)
+    }
+
+    /** The route shown in the hero card: the one picked, else the relevant one. */
+    private fun heroRouteNow(): Route? {
+        val picked = RouteStore.load(this, heroId)
+        if (picked != null) return picked
+        val r = Routes.relevant(this)
+        heroId = r?.id
+        return r
+    }
+
     // --- Hero card ---
     private fun fetchHero() {
         if (fetching) return
+        val route = heroRouteNow() ?: return
         fetching = true
         refreshBtn.isEnabled = false
-        val trip = heroTrip
         val app = applicationContext
         Thread {
             try {
-                Trains.fetch(app, trip)
+                Trains.fetch(app, route)
                 NextTrainWidget.updateAll(app)
             } catch (e: Exception) {
                 // ignore
@@ -191,29 +221,63 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
-    private fun renderHero() {
+    /** One toggle button per route, rebuilt only when routes are added/renamed/reordered. */
+    private fun buildHeroButtons(routes: List<Route>) {
+        val sig = routes.joinToString("|") { it.id + ":" + it.name }
+        if (sig == heroSignature) return
+        heroSignature = sig
         binding = true
-        heroToggle.check(if (heroTrip == Trip.EVENING) R.id.hero_btn_evening else R.id.hero_btn_morning)
+        heroToggle.removeAllViews()
+        heroButtonIds.clear()
+        for (r in routes) {
+            val b = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle)
+            b.id = View.generateViewId()
+            b.text = r.name.ifBlank { "Route" }
+            heroToggle.addView(
+                b, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            )
+            heroButtonIds[b.id] = r.id
+        }
         binding = false
+        heroToggleScroll.visibility = if (routes.size > 1) View.VISIBLE else View.GONE
+    }
 
-        val trip = heroTrip
-        val cfg = TripStore.load(this, trip)
-        val now = System.currentTimeMillis()
-        heroRoute.text = trip.routeLabel
-        val board = Trains.cached(this, trip)
-
+    private fun renderHero() {
+        val routes = RouteStore.loadAll(this)
+        buildHeroButtons(routes)
+        val route = heroRouteNow()
         heroStatus.visibility = View.GONE
         heroThen.visibility = View.VISIBLE
         heroMessage.visibility = View.GONE
+        if (route == null) {
+            heroRoute.text = "No routes yet"
+            heroBig.text = "–"
+            heroThen.text = "Tap + Route to add one"
+            heroUpdated.text = ""
+            return
+        }
+        binding = true
+        heroButtonIds.entries.firstOrNull { it.value == route.id }?.let { heroToggle.check(it.key) }
+        binding = false
+
+        val now = System.currentTimeMillis()
+        heroRoute.text = route.lineLabel()
+        val board = Trains.cached(this, route)
+        val kind = if (route.isBus) "bus" else "train"
 
         if (board == null) {
             heroBig.text = "–"
-            heroThen.text = "No train times yet"
+            heroThen.text = if (route.hasStop) "No times yet" else "Tap the route below to pick a stop"
             heroUpdated.text = if (fetching) "Checking…" else ""
             return
         }
         heroUpdated.text = "Updated ${Trains.clock(board.fetchedAt)}"
 
+        if (board.stale(now)) {
+            heroBig.text = "–"
+            heroThen.text = "Times are out of date"
+            return
+        }
         if (board.textMode) {
             heroBig.text = "–"
             heroThen.visibility = View.GONE
@@ -222,33 +286,73 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val catchable = Trains.catchable(board, cfg.walkMin, now)
+        val catchable = Trains.catchable(board, route, now)
         val first = catchable.firstOrNull()
         val extra = ArrayList<String>()
         if (first == null) {
             heroBig.text = "–"
-            val next = board.departures.firstOrNull { !it.cancelled && it.dueMs > now }
-            heroThen.text = if (next != null) "No more trains you can catch soon · next ${Trains.clock(next.dueMs)}"
-            else "No more trains you can catch soon"
+            val next = Trains.matching(board, route).firstOrNull { !it.cancelled && it.dueMs > now }
+            val none = if (route.isBus) "No more buses you can catch soon" else "No more trains you can catch soon"
+            heroThen.text = if (next != null) "$none · next ${Trains.clock(next.dueMs)}" else none
         } else {
             heroBig.text = "${Trains.minutesUntil(first.dueMs, now)} min"
+            val what = if (route.isBus) Trains.headline(first, route) else "${Trains.clock(first.dueMs)} $kind"
             val second = catchable.getOrNull(1)
             heroThen.text = if (second != null) {
-                "${Trains.clock(first.dueMs)} train · then ${Trains.minutesUntil(second.dueMs, now)} min"
+                "$what · then ${Trains.minutesUntil(second.dueMs, now)} min"
             } else {
-                "${Trains.clock(first.dueMs)} train"
+                what
             }
-            val phrase = Trains.statusPhrase(first)
+            val phrase = Trains.statusPhrase(first, route.isBus)
             heroStatus.text = phrase.replaceFirstChar { it.uppercase() }
             heroStatus.visibility = View.VISIBLE
         }
-        board.departures.filter { it.cancelled && it.dueMs >= now - 60_000L && it.dueMs <= now + 45 * 60_000L }
+        Trains.matching(board, route)
+            .filter { it.cancelled && it.dueMs >= now - 60_000L && it.dueMs <= now + 45 * 60_000L }
             .forEach { extra.add("${Trains.clock(it.key)} cancelled") }
         board.alert?.let { extra.add(it) }
+        if (board.failed) extra.add("Couldn't refresh, showing the last times")
         if (extra.isNotEmpty()) {
             heroMessage.text = extra.joinToString("\n")
             heroMessage.visibility = View.VISIBLE
         }
+    }
+
+    // --- Route cards ---
+    private fun buildRouteCards() {
+        routesList.removeAllViews()
+        for (r in RouteStore.loadAll(this)) {
+            val card = layoutInflater.inflate(R.layout.card_route, routesList, false)
+            card.findViewById<TextView>(R.id.route_name).text = r.name.ifBlank { "Route" }
+            card.findViewById<ImageView>(R.id.route_mode_icon)
+                .setImageResource(if (r.isBus) R.drawable.ic_bus else R.drawable.ic_train)
+            card.findViewById<TextView>(R.id.route_line).text = r.lineLabel()
+            card.findViewById<ImageView>(R.id.route_travel_icon)
+                .setImageResource(if (r.isBike) R.drawable.ic_bike else R.drawable.ic_walk)
+            val place = when {
+                !r.hasPlace -> "place not set"
+                r.placeLabel != null -> r.placeLabel
+                else -> Geo.formatCoords(r.placeLat!!, r.placeLng!!)
+            }
+            val wifi = if (r.wifiSsids.isNotEmpty() && r.usesWifi) " · Wi-Fi" else ""
+            card.findViewById<TextView>(R.id.route_travel).text = "${r.travelMin} min · $place$wifi"
+            val summary = card.findViewById<TextView>(R.id.route_summary)
+            summary.text = summaryText(r)
+            val sw = card.findViewById<MaterialSwitch>(R.id.route_enabled)
+            sw.isChecked = r.enabled
+            sw.setOnCheckedChangeListener { _, on ->
+                RouteStore.setEnabled(this, r.id, on)
+                RouteStore.load(this, r.id)?.let { summary.text = summaryText(it) }
+                afterChange()
+            }
+            card.setOnClickListener { openEditor(r.id) }
+            routesList.addView(card)
+        }
+    }
+
+    private fun summaryText(r: Route): String {
+        if (!r.enabled) return "Off"
+        return Geo.describeWindow(r.days, r.startMin, r.endMin)
     }
 
     private fun sendTest() {
@@ -256,10 +360,16 @@ class MainActivity : AppCompatActivity() {
             toast("Allow notifications first")
             return
         }
+        val route = heroRouteNow()
+        if (route == null || !route.hasStop) {
+            toast("Add a route with a stop first")
+            return
+        }
         Toast.makeText(this, "Sending test notification…", Toast.LENGTH_SHORT).show()
         val app = applicationContext
+        val id = route.id
         Thread {
-            try { Trips.trigger(app, Trip.MORNING, force = true) } catch (e: Exception) { }
+            try { Routes.trigger(app, id, force = true) } catch (e: Exception) { }
         }.start()
     }
 
@@ -351,227 +461,8 @@ class MainActivity : AppCompatActivity() {
 
     // --- After any settings change ---
     private fun afterChange() {
-        val app = applicationContext
-        Alarms.scheduleAll(app)
-        Alarms.syncService(app)
-        NextTrainWidget.updateAll(app)
+        Routes.applyAll(applicationContext)
+        Shortcuts.update(applicationContext)
         renderHero()
-    }
-
-    private fun afterPlaceChange(trip: Trip, label: String) {
-        cards[trip]?.bind()
-        Geo.registerAll(applicationContext) { msg ->
-            runOnUiThread { toast("$msg — ${trip.placeName.lowercase()} set to $label") }
-        }
-        afterChange()
-    }
-
-    // --- Place lookup (current location, address, or "lat, lng") ---
-    @SuppressLint("MissingPermission")
-    private fun useCurrentLocation(trip: Trip) {
-        if (!has(Manifest.permission.ACCESS_FINE_LOCATION)) {
-            toast("Allow precise location first")
-            fixPrecise()
-            return
-        }
-        Toast.makeText(this, "Finding you…", Toast.LENGTH_SHORT).show()
-        try {
-            LocationServices.getFusedLocationProviderClient(this)
-                .getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, CancellationTokenSource().token)
-                .addOnSuccessListener { loc ->
-                    if (loc == null) {
-                        toast("No location fix yet, try again")
-                    } else {
-                        TripStore.setPlace(this, trip, loc.latitude, loc.longitude, null)
-                        afterPlaceChange(trip, "here (accuracy ${loc.accuracy.toInt()} m)")
-                    }
-                }
-                .addOnFailureListener { toast("Location failed: ${it.message}") }
-        } catch (e: Exception) {
-            toast("Location failed: ${e.message}")
-        }
-    }
-
-    private val coordRegex =
-        Regex("""^\s*([-+]?\d{1,3}(?:\.\d+)?)\s*,\s*([-+]?\d{1,3}(?:\.\d+)?)\s*$""")
-
-    private fun setFromAddress(trip: Trip, input: EditText) {
-        val text = input.text?.toString()?.trim().orEmpty()
-        if (text.isEmpty()) {
-            Toast.makeText(this, "Type an address or lat, lng first", Toast.LENGTH_SHORT).show(); return
-        }
-        val m = coordRegex.matchEntire(text)
-        if (m != null) {
-            val lat = m.groupValues[1].toDoubleOrNull()
-            val lng = m.groupValues[2].toDoubleOrNull()
-            if (lat != null && lng != null && lat in -90.0..90.0 && lng in -180.0..180.0) {
-                val label = Geo.formatCoords(lat, lng)
-                TripStore.setPlace(this, trip, lat, lng, label)
-                afterPlaceChange(trip, label)
-            } else {
-                toast("Coordinates out of range")
-            }
-            return
-        }
-        if (!Geocoder.isPresent()) {
-            toast("No geocoder on this phone, type lat, lng instead"); return
-        }
-        val geocoder = Geocoder(this, Locale.getDefault())
-        Toast.makeText(this, "Looking up address…", Toast.LENGTH_SHORT).show()
-        if (Build.VERSION.SDK_INT >= 33) {
-            try {
-                geocoder.getFromLocationName(text, 1, object : Geocoder.GeocodeListener {
-                    override fun onGeocode(addresses: MutableList<Address>) {
-                        val a = addresses.firstOrNull()
-                        runOnUiThread { onGeocoded(trip, a) }
-                    }
-
-                    override fun onError(errorMessage: String?) {
-                        runOnUiThread { onGeocoded(trip, null) }
-                    }
-                })
-            } catch (e: Exception) {
-                onGeocoded(trip, null)
-            }
-        } else {
-            Thread {
-                val a = try {
-                    geocodeLegacy(geocoder, text)
-                } catch (e: Exception) {
-                    null
-                }
-                runOnUiThread { onGeocoded(trip, a) }
-            }.start()
-        }
-    }
-
-    @Suppress("DEPRECATION")
-    private fun geocodeLegacy(geocoder: Geocoder, text: String): Address? =
-        geocoder.getFromLocationName(text, 1)?.firstOrNull()
-
-    private fun onGeocoded(trip: Trip, a: Address?) {
-        if (isFinishing || isDestroyed) return
-        if (a == null || !a.hasLatitude() || !a.hasLongitude()) {
-            toast("Couldn't find that address"); return
-        }
-        val line = if (a.maxAddressLineIndex >= 0) a.getAddressLine(0) else null
-        val label = line ?: Geo.formatCoords(a.latitude, a.longitude)
-        TripStore.setPlace(this, trip, a.latitude, a.longitude, label)
-        afterPlaceChange(trip, label)
-    }
-
-    // --- Trip card ---
-    private inner class TripCard(val trip: Trip, root: View) {
-        private val header: View = root.findViewById(R.id.trip_header)
-        private val details: View = root.findViewById(R.id.trip_details)
-        private val title: TextView = root.findViewById(R.id.trip_title)
-        private val summary: TextView = root.findViewById(R.id.trip_summary)
-        private val enabled: MaterialSwitch = root.findViewById(R.id.trip_enabled)
-        private val place: TextView = root.findViewById(R.id.trip_place)
-        private val useLocation: MaterialButton = root.findViewById(R.id.trip_use_location)
-        private val address: EditText = root.findViewById(R.id.trip_address)
-        private val setAddress: MaterialButton = root.findViewById(R.id.trip_set_address)
-        private val days: ChipGroup = root.findViewById(R.id.trip_days)
-        private val from: MaterialButton = root.findViewById(R.id.trip_from)
-        private val to: MaterialButton = root.findViewById(R.id.trip_to)
-        private val walkLabel: TextView = root.findViewById(R.id.trip_walk_label)
-        private val walk: Slider = root.findViewById(R.id.trip_walk)
-        private val chips = LinkedHashMap<Int, Chip>()
-        private var cardBinding = false
-
-        init {
-            title.text = trip.cardTitle
-            for ((day, letter) in TripStore.WEEK) {
-                val chip = layoutInflater.inflate(R.layout.item_day_chip, days, false) as Chip
-                chip.id = View.generateViewId()
-                chip.text = letter
-                chip.setOnCheckedChangeListener { _, _ ->
-                    if (!cardBinding) {
-                        val set = chips.filter { it.value.isChecked }.keys
-                        TripStore.setDays(this@MainActivity, trip, set)
-                        summary.text = summaryText(TripStore.load(this@MainActivity, trip))
-                        afterChange()
-                    }
-                }
-                chips[day] = chip
-                days.addView(chip)
-            }
-            // Collapsed by default once the place is set; tap the header to expand.
-            details.visibility = if (TripStore.load(this@MainActivity, trip).hasPlace) View.GONE else View.VISIBLE
-            header.setOnClickListener {
-                details.visibility = if (details.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-            }
-            enabled.setOnCheckedChangeListener { _, on ->
-                if (!cardBinding) {
-                    TripStore.setEnabled(this@MainActivity, trip, on)
-                    summary.text = summaryText(TripStore.load(this@MainActivity, trip))
-                    afterChange()
-                }
-            }
-            useLocation.setOnClickListener { useCurrentLocation(trip) }
-            setAddress.setOnClickListener { setFromAddress(trip, address) }
-            from.setOnClickListener {
-                val cfg = TripStore.load(this@MainActivity, trip)
-                pickTime("Leave window starts", cfg.startMin) { min ->
-                    TripStore.setStart(this@MainActivity, trip, min)
-                    bind()
-                    afterChange()
-                }
-            }
-            to.setOnClickListener {
-                val cfg = TripStore.load(this@MainActivity, trip)
-                pickTime("Leave window ends", cfg.endMin) { min ->
-                    TripStore.setEnd(this@MainActivity, trip, min)
-                    bind()
-                    afterChange()
-                }
-            }
-            walk.addOnChangeListener { _, value, fromUser ->
-                val v = value.toInt().coerceIn(1, 30)
-                walkLabel.text = "Walk to station: $v min"
-                if (fromUser && !cardBinding) {
-                    TripStore.setWalk(this@MainActivity, trip, v)
-                    NextTrainWidget.updateAll(applicationContext)
-                    renderHero()
-                }
-            }
-        }
-
-        fun bind() {
-            cardBinding = true
-            val cfg = TripStore.load(this@MainActivity, trip)
-            enabled.isChecked = cfg.enabled
-            summary.text = summaryText(cfg)
-            place.text = when {
-                !cfg.hasPlace -> "Not set yet"
-                cfg.placeLabel != null -> cfg.placeLabel
-                else -> Geo.formatCoords(cfg.lat!!, cfg.lng!!)
-            }
-            for ((day, chip) in chips) chip.isChecked = day in cfg.days
-            from.text = "From ${Geo.formatTime(cfg.startMin)}"
-            to.text = "To ${Geo.formatTime(cfg.endMin)}"
-            walk.value = cfg.walkMin.coerceIn(1, 30).toFloat()
-            walkLabel.text = "Walk to station: ${cfg.walkMin} min"
-            cardBinding = false
-        }
-
-        private fun summaryText(cfg: TripConfig): String {
-            if (!cfg.enabled) return "Off"
-            val where = if (cfg.hasPlace) "" else " · place not set"
-            return Geo.describeWindow(cfg.days, cfg.startMin, cfg.endMin) + where
-        }
-    }
-
-    private fun pickTime(title: String, current: Int, onPicked: (Int) -> Unit) {
-        val picker = MaterialTimePicker.Builder()
-            .setTimeFormat(TimeFormat.CLOCK_24H)
-            .setHour(current / 60)
-            .setMinute(current % 60)
-            .setTitleText(title)
-            .build()
-        picker.addOnPositiveButtonClickListener {
-            onPicked(picker.hour * 60 + picker.minute)
-        }
-        picker.show(supportFragmentManager, "time")
     }
 }
