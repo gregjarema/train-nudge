@@ -8,7 +8,7 @@ import android.content.Intent
 import android.os.Build
 
 /**
- * Starts the leave-detection service at the start of each trip window and stops it at the end,
+ * Starts the leave-detection service at the start of each route window and stops it at the end,
  * using one exact alarm for the next window boundary.
  */
 object Alarms {
@@ -20,11 +20,11 @@ object Alarms {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
 
-    /** Next start or end of any enabled trip window (with a place set), or null. */
+    /** Next start or end of any enabled route window (with a place and stop set), or null. */
     fun nextBoundary(c: Context, nowMs: Long): Long? =
-        TripStore.loadAll(c)
-            .filter { it.enabled && it.hasPlace && it.days.isNotEmpty() }
-            .flatMap { cfg -> Geo.windowTimes(cfg, nowMs).flatMap { listOf(it.first, it.second) } }
+        RouteStore.loadAll(c)
+            .filter { it.enabled && it.hasPlace && it.hasStop && it.days.isNotEmpty() }
+            .flatMap { r -> Geo.windowTimes(r, nowMs).flatMap { listOf(it.first, it.second) } }
             .filter { it > nowMs }
             .minOrNull()
 
@@ -58,7 +58,7 @@ object Alarms {
     fun syncService(c: Context) {
         val intent = Intent(c, WatchService::class.java)
         try {
-            if (Trips.active(c).isNotEmpty()) c.startForegroundService(intent) else c.stopService(intent)
+            if (Routes.active(c).isNotEmpty()) c.startForegroundService(intent) else c.stopService(intent)
         } catch (e: Exception) {
             // e.g. ForegroundServiceStartNotAllowedException: geofence still works
         }

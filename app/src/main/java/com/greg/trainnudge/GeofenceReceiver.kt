@@ -10,15 +10,19 @@ class GeofenceReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val event = try { GeofencingEvent.fromIntent(intent) } catch (e: Exception) { null } ?: return
         if (event.hasError() || event.geofenceTransition != Geofence.GEOFENCE_TRANSITION_EXIT) return
-        // "home" -> Morning, "work" -> Evening
-        val trips = event.triggeringGeofences.orEmpty().mapNotNull { Trip.fromFenceId(it.requestId) }.distinct()
-        if (trips.isEmpty()) return
+        // requestId = route id
+        val ids = try {
+            event.triggeringGeofences.orEmpty().map { it.requestId }.distinct()
+        } catch (e: Exception) {
+            emptyList()
+        }
+        if (ids.isEmpty()) return
         val result = goAsync()
         val app = context.applicationContext
         Thread {
             try {
-                for (t in trips) {
-                    try { Trips.trigger(app, t) } catch (e: Exception) { }
+                for (id in ids) {
+                    try { Routes.trigger(app, id) } catch (e: Exception) { }
                 }
             } finally {
                 result.finish()
