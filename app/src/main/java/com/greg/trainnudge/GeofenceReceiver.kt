@@ -8,12 +8,21 @@ import com.google.android.gms.location.GeofencingEvent
 
 class GeofenceReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val event = GeofencingEvent.fromIntent(intent) ?: return
+        val event = try { GeofencingEvent.fromIntent(intent) } catch (e: Exception) { null } ?: return
         if (event.hasError() || event.geofenceTransition != Geofence.GEOFENCE_TRANSITION_EXIT) return
-        if (!Geo.inWindow(context)) return
+        // "home" -> Morning, "work" -> Evening
+        val trips = event.triggeringGeofences.orEmpty().mapNotNull { Trip.fromFenceId(it.requestId) }.distinct()
+        if (trips.isEmpty()) return
         val result = goAsync()
+        val app = context.applicationContext
         Thread {
-            try { Geo.fetchAndNotify(context.applicationContext) } finally { result.finish() }
+            try {
+                for (t in trips) {
+                    try { Trips.trigger(app, t) } catch (e: Exception) { }
+                }
+            } finally {
+                result.finish()
+            }
         }.start()
     }
 }

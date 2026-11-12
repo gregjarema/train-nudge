@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Train Nudge</string>
+    <string name="widget_description">Minutes until your next two trains</string>
+    <string name="shortcut_morning_short">To Perth</string>
+    <string name="shortcut_morning_long">Mosman Park → Perth</string>
+    <string name="shortcut_evening_short">To home</string>
+    <string name="shortcut_evening_long">City West → Home</string>
+    <string name="refresh">Refresh</string>
+    <string name="morning">Morning</string>
+    <string name="evening">Evening</string>
+    <string name="setup_title">Finish setting up</string>
+    <string name="setup_body">Train Nudge needs these to work in the background.</string>
+    <string name="fix">Fix</string>
+    <string name="place">Place</string>
+    <string name="use_current_location">Use current location</string>
+    <string name="address_hint">Address or lat, lng</string>
+    <string name="set_from_address">Set from address</string>
+    <string name="days">Days</string>
+    <string name="times">Times (Perth time)</string>
+    <string name="send_test">Send test notification</string>
+    <string name="widget_placeholder">–</string>
+    <string name="widget_preview_1">6m</string>
+    <string name="widget_preview_2">13m</string>
+</resources>

@@ -6,6 +6,14 @@ import android.content.Intent
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (Geo.homeSet(context)) Geo.register(context.applicationContext)
+        val c = context.applicationContext
+        TripStore.migrate(c)
+        Geo.registerAll(c)
+        Alarms.scheduleAll(c)
+        Alarms.syncService(c)
+        try {
+            if (NextTrainWidget.hasWidgets(c)) WidgetWork.ensurePeriodic(c)
+            NextTrainWidget.updateAll(c)
+        } catch (e: Exception) { }
     }
 }

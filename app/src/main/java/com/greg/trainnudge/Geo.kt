@@ -2,79 +2,46 @@ package com.greg.trainnudge
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.app.Notification
+import android.location.Location
 import com.google.android.gms.location.Geofence
 import com.google.android.gms.location.GeofencingRequest
 import com.google.android.gms.location.LocationServices
-import java.net.HttpURLConnection
-import java.net.URL
+import com.google.android.gms.location.Priority
+import com.google.android.gms.tasks.CancellationTokenSource
+import com.google.android.gms.tasks.Tasks
 import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.TimeUnit
 
 object Geo {
     const val TRAINS_URL = "https://round-paper-dece.greg-jarema.workers.dev/"
     const val RADIUS_M = 100f
+    /** How close to home/work you must be when Wi-Fi drops for it to count as leaving. */
+    const val WIFI_RADIUS_M = 300f
 
-    fun prefs(c: Context) = c.getSharedPreferences("home", Context.MODE_PRIVATE)
-
-    fun homeSet(c: Context) = prefs(c).contains("lat")
-
-    fun saveHome(c: Context, lat: Double, lng: Double) {
-        prefs(c).edit().putString("lat", lat.toString()).putString("lng", lng.toString()).apply()
-    }
-
-    /** Saved home as (lat, lng), or null if not set. */
-    fun home(c: Context): Pair<Double, Double>? {
-        val p = prefs(c)
-        val lat = p.getString("lat", null)?.toDoubleOrNull() ?: return null
-        val lng = p.getString("lng", null)?.toDoubleOrNull() ?: return null
-        return Pair(lat, lng)
-    }
+    val PERTH: TimeZone = TimeZone.getTimeZone("Australia/Perth")
 
     fun formatCoords(lat: Double, lng: Double): String =
         String.format(Locale.US, "%.5f, %.5f", lat, lng)
 
-    // --- Notification window (days + times, Perth time) ---
-    // Days are java.util.Calendar.DAY_OF_WEEK ints (SUNDAY = 1 .. SATURDAY = 7).
-    // Defaults reproduce the original behaviour: every day, 06:00 to 22:00.
-    private const val DEFAULT_DAYS = "1,2,3,4,5,6,7"
-    const val DEFAULT_START_MIN = 6 * 60
-    const val DEFAULT_END_MIN = 22 * 60
-
-    fun days(c: Context): Set<Int> =
-        (prefs(c).getString("days", null) ?: DEFAULT_DAYS)
-            .split(",")
-            .mapNotNull { it.trim().toIntOrNull() }
-            .filter { it in 1..7 }
-            .toSet()
-
-    fun saveDays(c: Context, days: Set<Int>) {
-        prefs(c).edit().putString("days", days.sorted().joinToString(",")).apply()
-    }
-
-    fun startMin(c: Context): Int = prefs(c).getInt("startMin", DEFAULT_START_MIN)
-    fun endMin(c: Context): Int = prefs(c).getInt("endMin", DEFAULT_END_MIN)
-    fun saveStartMin(c: Context, min: Int) { prefs(c).edit().putInt("startMin", min).apply() }
-    fun saveEndMin(c: Context, min: Int) { prefs(c).edit().putInt("endMin", min).apply() }
-
     fun formatTime(min: Int): String = String.format(Locale.US, "%02d:%02d", min / 60, min % 60)
 
-    /** True when now (Perth time) is inside the chosen days/times window. */
-    fun inWindow(c: Context): Boolean {
-        val now = Calendar.getInstance(TimeZone.getTimeZone("Australia/Perth"))
+    /**
+     * True when [nowMs] (Perth time) is inside the days/times window.
+     * Days are java.util.Calendar.DAY_OF_WEEK ints (SUNDAY = 1 .. SATURDAY = 7).
+     * A window whose end is not after its start runs overnight.
+     */
+    fun inWindow(days: Set<Int>, start: Int, end: Int, nowMs: Long): Boolean {
+        val now = Calendar.getInstance(PERTH)
+        now.timeInMillis = nowMs
         val minute = now.get(Calendar.HOUR_OF_DAY) * 60 + now.get(Calendar.MINUTE)
         val today = now.get(Calendar.DAY_OF_WEEK)
         val yesterday = if (today == Calendar.SUNDAY) Calendar.SATURDAY else today - 1
-        val days = days(c)
-        val start = startMin(c)
-        val end = endMin(c)
         return if (start < end) {
             today in days && minute >= start && minute < end
         } else {
@@ -83,9 +50,34 @@ object Geo {
         }
     }
 
-    /** e.g. "Mon-Fri 06:30-08:30" or "Every day 06:00-22:00". */
-    fun describeWindow(c: Context): String {
-        val d = days(c)
+    /** Start and end times (ms) of every window occurrence from yesterday to ~a week ahead. */
+    fun windowTimes(cfg: TripConfig, nowMs: Long): List<Pair<Long, Long>> {
+        val out = ArrayList<Pair<Long, Long>>()
+        val cal = Calendar.getInstance(PERTH)
+        cal.timeInMillis = nowMs
+        cal.set(Calendar.HOUR_OF_DAY, 0)
+        cal.set(Calendar.MINUTE, 0)
+        cal.set(Calendar.SECOND, 0)
+        cal.set(Calendar.MILLISECOND, 0)
+        cal.add(Calendar.DAY_OF_YEAR, -1)
+        for (i in 0 until 9) {
+            if (cal.get(Calendar.DAY_OF_WEEK) in cfg.days) {
+                val midnight = cal.timeInMillis
+                val s = midnight + cfg.startMin * 60_000L
+                val endMin = if (cfg.endMin > cfg.startMin) cfg.endMin else cfg.endMin + 1440
+                out.add(Pair(s, midnight + endMin * 60_000L))
+            }
+            cal.add(Calendar.DAY_OF_YEAR, 1)
+        }
+        return out
+    }
+
+    /** Next time (ms) after [nowMs] that this trip's window starts, or null. */
+    fun nextStart(cfg: TripConfig, nowMs: Long): Long? =
+        windowTimes(cfg, nowMs).map { it.first }.filter { it > nowMs }.minOrNull()
+
+    /** e.g. "Mon–Fri 06:30–08:30" or "Every day 06:00–22:00". */
+    fun describeWindow(days: Set<Int>, start: Int, end: Int): String {
         val order = listOf(
             Calendar.MONDAY to "Mon", Calendar.TUESDAY to "Tue", Calendar.WEDNESDAY to "Wed",
             Calendar.THURSDAY to "Thu", Calendar.FRIDAY to "Fri", Calendar.SATURDAY to "Sat",
@@ -93,73 +85,86 @@ object Geo {
         )
         val weekdays = setOf(Calendar.MONDAY, Calendar.TUESDAY, Calendar.WEDNESDAY, Calendar.THURSDAY, Calendar.FRIDAY)
         val dayText = when {
-            d.isEmpty() -> "No days"
-            d.size == 7 -> "Every day"
-            d == weekdays -> "Mon\u2013Fri"
-            d == setOf(Calendar.SATURDAY, Calendar.SUNDAY) -> "Sat\u2013Sun"
-            else -> order.filter { it.first in d }.joinToString(" ") { it.second }
+            days.isEmpty() -> "No days"
+            days.size == 7 -> "Every day"
+            days == weekdays -> "Mon–Fri"
+            days == setOf(Calendar.SATURDAY, Calendar.SUNDAY) -> "Sat–Sun"
+            else -> order.filter { it.first in days }.joinToString(" ") { it.second }
         }
-        return "$dayText ${formatTime(startMin(c))}\u2013${formatTime(endMin(c))}"
+        return "$dayText ${formatTime(start)}–${formatTime(end)}"
     }
+
+    fun distanceM(lat1: Double, lng1: Double, lat2: Double, lng2: Double): Float {
+        val out = FloatArray(1)
+        Location.distanceBetween(lat1, lng1, lat2, lng2, out)
+        return out[0]
+    }
+
+    fun hasFine(c: Context) =
+        c.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    fun hasAnyLocation(c: Context) = hasFine(c) ||
+        c.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
 
     private fun pending(c: Context): PendingIntent = PendingIntent.getBroadcast(
         c, 0, Intent(c, GeofenceReceiver::class.java),
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
     )
 
+    /** (Re)register 100 m EXIT geofences for every trip with a place set ("home", "work"). */
     @SuppressLint("MissingPermission")
-    fun register(c: Context, onDone: (String) -> Unit = {}) {
-        val p = prefs(c)
-        val lat = p.getString("lat", null)?.toDoubleOrNull()
-        val lng = p.getString("lng", null)?.toDoubleOrNull()
-        if (lat == null || lng == null) { onDone("No home location saved"); return }
-        if (c.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-            onDone("Location permission missing"); return
-        }
-        val geofence = Geofence.Builder()
-            .setRequestId("home")
-            .setCircularRegion(lat, lng, RADIUS_M)
-            .setExpirationDuration(Geofence.NEVER_EXPIRE)
-            .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_EXIT)
-            .build()
-        val request = GeofencingRequest.Builder()
-            .setInitialTrigger(0)
-            .addGeofence(geofence)
-            .build()
-        val client = LocationServices.getGeofencingClient(c)
-        client.removeGeofences(pending(c)).addOnCompleteListener {
-            client.addGeofences(request, pending(c))
-                .addOnSuccessListener { onDone("Geofence active") }
-                .addOnFailureListener { onDone("Geofence failed: ${it.message}") }
-        }
-    }
-
-    /** Blocking. Call from a background thread. */
-    fun fetchAndNotify(c: Context) {
-        val text = try {
-            val conn = URL(TRAINS_URL).openConnection() as HttpURLConnection
-            conn.connectTimeout = 8000
-            conn.readTimeout = 8000
-            conn.inputStream.bufferedReader().use { it.readText() }.trim()
+    fun registerAll(c: Context, onDone: (String) -> Unit = {}) {
+        try {
+            if (!hasFine(c)) { onDone("Location permission missing"); return }
+            val fences = TripStore.loadAll(c).filter { it.hasPlace }.map { cfg ->
+                Geofence.Builder()
+                    .setRequestId(cfg.trip.fenceId)
+                    .setCircularRegion(cfg.lat!!, cfg.lng!!, RADIUS_M)
+                    .setExpirationDuration(Geofence.NEVER_EXPIRE)
+                    .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_EXIT)
+                    .build()
+            }
+            val client = LocationServices.getGeofencingClient(c)
+            client.removeGeofences(pending(c)).addOnCompleteListener {
+                if (fences.isEmpty()) { onDone("No places set yet"); return@addOnCompleteListener }
+                val request = GeofencingRequest.Builder()
+                    .setInitialTrigger(0)
+                    .addGeofences(fences)
+                    .build()
+                try {
+                    client.addGeofences(request, pending(c))
+                        .addOnSuccessListener { onDone("Geofence active") }
+                        .addOnFailureListener { onDone("Geofence failed: ${it.message}") }
+                } catch (e: Exception) {
+                    onDone("Geofence failed: ${e.message}")
+                }
+            }
         } catch (e: Exception) {
-            "Couldn't get train times"
+            onDone("Geofence failed: ${e.message}")
         }
-        notify(c, text)
     }
 
-    private fun notify(c: Context, text: String) {
-        if (c.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
-        val nm = c.getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(
-            NotificationChannel("trains", "Train times", NotificationManager.IMPORTANCE_HIGH)
-        )
-        val n = Notification.Builder(c, "trains")
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle("Train to Perth")
-            .setContentText(text)
-            .setStyle(Notification.BigTextStyle().bigText(text))
-            .setAutoCancel(true)
-            .build()
-        nm.notify(1, n)
+    /** Blocking quick location fix. Call from a background thread. Null if unavailable. */
+    @SuppressLint("MissingPermission")
+    fun quickLocation(c: Context): Location? {
+        if (!hasAnyLocation(c)) return null
+        return try {
+            val client = LocationServices.getFusedLocationProviderClient(c)
+            val current: Location? = try {
+                Tasks.await(
+                    client.getCurrentLocation(Priority.PRIORITY_BALANCED_POWER_ACCURACY, CancellationTokenSource().token),
+                    20, TimeUnit.SECONDS
+                )
+            } catch (e: Exception) {
+                null
+            }
+            current ?: try {
+                Tasks.await(client.lastLocation, 5, TimeUnit.SECONDS)
+            } catch (e: Exception) {
+                null
+            }
+        } catch (e: Exception) {
+            null
+        }
     }
 }
