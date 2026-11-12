@@ -392,6 +392,10 @@ class RouteEditorActivity : AppCompatActivity() {
         travelAuto.text = when {
             !draft.hasPlace || !draft.hasStop -> "Set a start place and a stop to work out the time"
             computing -> "Working out the $how time…"
+            !Places.inPerthArea(draft.placeLat!!, draft.placeLng!!) ->
+                "Your start place isn't in Perth (${Geo.formatCoords(draft.placeLat!!, draft.placeLng!!)}). Set it again above."
+            draft.travelDistM > 50_000 ->
+                "That stop is ${Travel.formatDistance(draft.travelDistM)} from your start place. Check both are right."
             draft.travelDistM > 0 -> "$how ${draft.travelMinAuto} min · ${Travel.formatDistance(draft.travelDistM)}"
             else -> "$how ${draft.travelMinAuto} min"
         }
