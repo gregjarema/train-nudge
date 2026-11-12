@@ -98,10 +98,163 @@ async function legacy(request) {
   return new Response(text);
 }
 
+// ---------- v3: generic boards for any train station or bus stop ----------
+// GET /?mode=train&station=Mosman%20Park%20Stn  -> all departures at that station (app filters by dest)
+// GET /?mode=bus&stop=10144                     -> all departures at that bus stop (app filters by route)
+// Departure: {due, scheduled, status, delayMin, cancelled, platform, dest, route, realtime}
+
+const perthNow = () => new Date(Date.now() + 8 * 3600 * 1000); // UTC fields == Perth wall clock
+const pad2 = (x) => String(x).padStart(2, "0");
+
+async function trainBoard(station) {
+  const { trips, updated } = await loadTrips(station);
+  const now = Date.now();
+  const departures = trips
+    .map((t) => {
+      const due = isoFromFeed(t.actual);
+      return {
+        due,
+        scheduled: isoFromFeed(t.scheduled),
+        status: t.cancelled ? "Cancelled" : t.delayMin > 0 ? "Delayed" : "On time",
+        delayMin: t.delayMin,
+        cancelled: t.cancelled,
+        platform: t.platform || null,
+        dest: t.dest,
+        route: null,
+        realtime: true,
+      };
+    })
+    .filter((d) => d.due && msFromIso(d.due) > now - 60_000)
+    .sort((a, b) => msFromIso(a.due) - msFromIso(b.due))
+    .slice(0, 12);
+  return { stop: station.replace(/ Stn$/, ""), mode: "train", updated: updated ? updated + "+08:00" : null, departures, alert: null };
+}
+
+// Transperth website session (cookies + page-scoped token), reused across requests in this isolate.
+let session = null; // {cookie, token, at}
+const UA = "Mozilla/5.0 (Linux; Android 15) TrainNudge/3.0";
+
+function collectCookies(res) {
+  const list = typeof res.headers.getSetCookie === "function" ? res.headers.getSetCookie() : [res.headers.get("set-cookie") || ""];
+  return list.map((c) => c.split(";")[0].trim()).filter((c) => c.includes("=")).join("; ");
+}
+
+async function getSession(stopNumber, force) {
+  if (!force && session && Date.now() - session.at < 20 * 60_000) return session;
+  const res = await fetch(
+    "https://www.transperth.wa.gov.au/Journey-Planner/Stops-Near-You?locationtype=stop&location=" + encodeURIComponent(stopNumber),
+    { headers: { "User-Agent": UA }, redirect: "manual" }
+  );
+  const html = await res.text();
+  const m = html.match(/name="__RequestVerificationToken" type="hidden" value="([^"]+)"/);
+  const cookie = collectCookies(res);
+  if (!m || !cookie) throw new Error("Couldn't start Transperth session (HTTP " + res.status + ")");
+  session = { cookie, token: m[1], at: Date.now() };
+  return session;
+}
+
+async function busTimetable(stopNumber, retry = true) {
+  const s = await getSession(stopNumber, false);
+  const n = perthNow();
+  const body = new URLSearchParams({
+    StopNumber: stopNumber,
+    SearchDate: `${n.getUTCFullYear()}-${pad2(n.getUTCMonth() + 1)}-${pad2(n.getUTCDate())}`,
+    SearchTime: `${pad2(n.getUTCHours())}:${pad2(n.getUTCMinutes())}`,
+    IsRealTimeChecked: "true",
+    ReturnNoteCodes: "DV",
+    MaxTripCount: "8",
+  });
+  const res = await fetch("https://www.transperth.wa.gov.au/API/SilverRailRestService/SilverRailService/GetStopTimetableAsync", {
+    method: "POST",
+    headers: {
+      "User-Agent": UA,
+      "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+      RequestVerificationToken: s.token,
+      ModuleId: "5310",
+      TabId: "141",
+      "X-Requested-With": "XMLHttpRequest",
+      Cookie: s.cookie,
+    },
+    body,
+  });
+  if ((res.status === 401 || res.status === 403) && retry) {
+    session = null;
+    await getSession(stopNumber, true);
+    return busTimetable(stopNumber, false);
+  }
+  if (res.status === 429) throw new Error("Transperth is rate-limiting, try again in a minute");
+  if (!res.ok) throw new Error("Transperth bus API HTTP " + res.status);
+  return res.json();
+}
+
+// "2026-11-12T13:14" + "13:16:30" -> ISO with +08:00, rolling past midnight if needed.
+function busIso(departTime, estimate) {
+  if (!departTime) return null;
+  const date = departTime.slice(0, 10);
+  if (!estimate) return `${departTime.length === 16 ? departTime + ":00" : departTime}+08:00`;
+  let iso = `${date}T${estimate.length === 5 ? estimate + ":00" : estimate}+08:00`;
+  const sched = Date.parse(`${departTime.length === 16 ? departTime + ":00" : departTime}+08:00`);
+  let t = Date.parse(iso);
+  if (t - sched < -12 * 3600_000) t += 24 * 3600_000; // estimate is after midnight
+  if (t - sched > 12 * 3600_000) t -= 24 * 3600_000;
+  const d = new Date(t + 8 * 3600_000);
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}T${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}+08:00`;
+}
+
+async function busBoard(stopNumber) {
+  const cacheKey = new Request("https://cache.trainnudge/bus/" + stopNumber);
+  const cache = caches.default;
+  const hit = await cache.match(cacheKey);
+  if (hit) return hit.json();
+  const j = await busTimetable(stopNumber);
+  if (j.result && j.result !== "success") throw new Error("Transperth bus API: " + j.result);
+  const now = Date.now();
+  const departures = (j.trips || [])
+    .map((t) => {
+      const rt = t.RealTimeInfo || null;
+      const cancelled = !!(rt && rt.IsCancelled) || !!(t.Summary && t.Summary.RealTimeInfo && t.Summary.RealTimeInfo.IsCancelled);
+      const statusText = t.RealTimeStopStatusDetail || "";
+      const dm = statusText.match(/(\d+)\s*min/i);
+      const late = /delay|late/i.test(statusText);
+      const delayMin = late && dm ? parseInt(dm[1], 10) : 0;
+      return {
+        due: busIso(t.DepartTime, rt && rt.EstimatedDepartureTime),
+        scheduled: busIso(t.DepartTime, null),
+        status: cancelled ? "Cancelled" : delayMin > 0 ? "Delayed" : "On time",
+        delayMin,
+        cancelled,
+        platform: null,
+        dest: (t.Summary && t.Summary.Headsign) || (t.Destination && t.Destination.Name) || "",
+        route: (t.Summary && (t.Summary.RouteCode || t.Summary.DisplayRouteCode)) || null,
+        realtime: !!t.IsRealTime,
+      };
+    })
+    .filter((d) => d.due && msFromIso(d.due) > now - 60_000)
+    .sort((a, b) => msFromIso(a.due) - msFromIso(b.due));
+  const out = {
+    stop: (j.stop && j.stop.Description) || "Stop " + stopNumber,
+    mode: "bus",
+    updated: new Date().toISOString(),
+    departures,
+    alert: null,
+  };
+  // Cache 45s so several phones/widgets don't hammer Transperth (it rate-limits hard).
+  await cache.put(cacheKey, new Response(JSON.stringify(out), { headers: { "cache-control": "max-age=45", "content-type": "application/json" } }));
+  return out;
+}
+
 export default {
   async fetch(request) {
     const params = new URL(request.url).searchParams;
     try {
+      const mode = params.get("mode");
+      if (mode === "train" && params.get("station")) {
+        return Response.json(await trainBoard(params.get("station")), { headers: { "cache-control": "no-store" } });
+      }
+      if (mode === "bus" && /^\d{4,6}$/.test(params.get("stop") || "")) {
+        return Response.json(await busBoard(params.get("stop")), { headers: { "cache-control": "no-store" } });
+      }
+      if (mode) return Response.json({ error: "Bad request" }, { status: 400 });
       if (params.has("stop")) {
         const b = await board(params.get("stop"), params.get("towards") || "");
         if (!b) return Response.json({ error: "Unknown stop or towards" }, { status: 400 });
@@ -109,7 +262,7 @@ export default {
       }
       return await legacy(request);
     } catch (e) {
-      if (params.has("stop")) return Response.json({ error: String(e && e.message || e) }, { status: 502 });
+      if (params.has("stop") || params.has("mode")) return Response.json({ error: String(e && e.message || e) }, { status: 502 });
       return new Response("Couldn't get train times");
     }
   },
